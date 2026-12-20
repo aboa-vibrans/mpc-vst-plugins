@@ -41,3 +41,9 @@ const mpc_engine_t *mpc_engine(void);
  * (a C++ engine defines it extern "C", as it does mpc_engine()). Unlike HAS_DISPLAY_REV, nothing is polled: only the
  * keys the engine names are read back. `poc/selfset` is the test engine. */
 int mpc_engine_changed(void *inst, char *key, int len) __attribute__((weak));
+
+/* Optional: told when a layout popup's option list opens (open 1) or closes (0), with the key of the option parameter it
+ * lists, under the engine lock. For an engine that shows something over the open list (marks on its options) through a
+ * parameter of its own: it can report that parameter (mpc_engine_changed) as the list opens and closes. A weak symbol,
+ * like mpc_engine_changed: an engine that doesn't define it is unaffected. */
+void mpc_engine_popup(void *inst, const char *key, int open) __attribute__((weak));

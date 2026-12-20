@@ -114,6 +114,8 @@ enum {
     effGetEffectName = 45, effGetVendorString = 47, effGetProductString = 48,
     effGetVendorVersion = 49, effCanDo = 51, effGetVstVersion = 58,
 };
+#define RESET_UNDO 8          /* resets of one control MPC's UNDO can take back */
+#define RESET_REST 0.25f      /* a "<key>__reset" rests at 0 and at this in turn (see set_param_now): MPC's UNDO needs a change */
 enum { audioMasterAutomate = 0, audioMasterGetTime = 7, audioMasterUpdateDisplay = 42, kVstTempoValid = 1 << 10 };
 enum { kVstTransportPlaying = 1 << 1, kVstPpqPosValid = 1 << 9 };
 enum { effFlagsCanReplacing = 1 << 4, effFlagsProgramChunks = 1 << 5, effFlagsIsSynth = 1 << 8 };
@@ -143,6 +145,11 @@ typedef struct {
     char last_rev[16];       /* HAS_DISPLAY_REV: the "display_rev" last seen */
     float last_norm[NPARAMS];   /* HAS_DISPLAY_REV: value last reported per param (-1 = never) */
     float open[NPARAMS];     /* popup "open" flags (popup.h): kept here, never sent to the DSP or saved */
+    char told_open[NPARAMS]; /* the open flags mpc_engine_popup() last heard (tell_popups()) */
+    float reset_prev[NPARAMS][RESET_UNDO];   /* "double_tap": "reset": each control's values before its last resets */
+    unsigned char reset_n[NPARAMS];          /* (how many of them), for MPC's UNDO of a reset (see set_param_now) */
+    float reset_rest[NPARAMS];               /* the value a "<key>__reset" was last reported at: 0 or RESET_REST */
+    float hold_to[NPARAMS];                  /* what holdFrames reports a momentary param back at (0 but for resets) */
     char chunk[8192];
     pthread_mutex_t lock;    /* one engine call at a time: see eng_set() */
     int nrpn;                /* HAS_NRPN: the parameter CC 99/98 selected (-1: none), its coarse value from CC 6 */
@@ -205,11 +212,17 @@ static float str_to_norm(const param_t *p, const char *s) {
     return p->max > p->min ? clamp01((float)((atof(s) - p->min) / (p->max - p->min))) : 0;
 }
 
+/* vst.json "double_tap": "reset": a hidden "<key>__reset" trigger (params.h reset_of = the control it resets). Kept in the
+ * wrapper like a popup flag: never sent to the engine or saved, always reads 0. MPC's UNDO of a reset sets it back to 0
+ * (set_param_now): the control's value before the reset comes back. */
+static int reset_is(int i) { return PARAMS[i].reset_of >= 0; }
+
 static float get_norm(wrap_t *w, int i) {
     char buf[64];
     if (i < 0 || i >= NPARAMS) return 0;
     if (i == 0 && __atomic_load_n(&w->has_pend0, __ATOMIC_ACQUIRE)) return w->pend0;   /* set, not applied yet */
     if (popup_is(i)) return w->open[i];
+    if (reset_is(i)) return w->reset_rest[i];
     if (PARAMS[i].string_display) {
         /* a text param's value is not its text: a DSP may expose "<key>_on" (list-tile selection) */
         char k2[96];
@@ -233,6 +246,47 @@ static float settle(float pos, float cur, float last) {
     return dir > 0 ? ceilf(pos - 0.001f) : floorf(pos + 0.001f);
 }
 
+/* A double tap on control t (its "<key>__reset" trigger): back to the engine's default for it, get_param("<key>_default")
+ * in the param's own units (an engine whose defaults depend on what the page shows, such as a slot's type), else the
+ * params.json "default". The host hears the new value from housekeeping(), as for a value the engine changed. */
+static void put_value(wrap_t *w, int t, const char *buf) {
+    eng_set(w, PARAMS[t].key, buf);
+    w->last_pos[t] = -1;
+    w->qacc[t] = 0;
+    w->changed[t] = 1;
+    if (PARAMS[t].refresh_display) w->need_update_display = 1;
+}
+static void reset_to_default(wrap_t *w, int t) {
+    const param_t *tp = &PARAMS[t];
+    char k2[96], buf[64];
+    if (w->reset_n[t] == RESET_UNDO) memmove(w->reset_prev[t], w->reset_prev[t] + 1, (RESET_UNDO - 1) * sizeof(float)), w->reset_n[t]--;
+    w->reset_prev[t][w->reset_n[t]++] = get_norm(w, t);
+    snprintf(k2, sizeof k2, "%s_default", tp->key);
+    if (eng_get(w, k2, buf, sizeof buf) <= 0) norm_to_str(tp, tp->def, buf, sizeof buf);
+    put_value(w, t, buf);
+}
+/* MPC's UNDO of a reset (a Force, 2026-12-02: the history shows "Set Plugin Parameter: <name> Reset", the trigger, as
+ * MPC records only what a tap or a Q-Link set, not what the plugin reports): the value before it back */
+static void undo_reset(wrap_t *w, int t) {
+    char buf[64];
+    if (!w->reset_n[t]) return;
+    norm_to_str(&PARAMS[t], w->reset_prev[t][--w->reset_n[t]], buf, sizeof buf);
+    put_value(w, t, buf);
+}
+
+/* engine.h mpc_engine_popup(): a list that opened or closed since the engine last heard */
+static void tell_popups(wrap_t *w) {
+    if (!mpc_engine_popup) return;
+    for (int i = 0; i < NPARAMS; i++) {
+        char o = popup_is(i) && w->open[i] > 0.5f;
+        if (o == w->told_open[i]) continue;
+        w->told_open[i] = o;
+        pthread_mutex_lock(&w->lock);
+        mpc_engine_popup(w->dsp, PARAMS[PARAMS[i].popup_of].key, o);
+        pthread_mutex_unlock(&w->lock);
+    }
+}
+
 static void set_param_now(AEffect *e, int32_t i, float n) {
     wrap_t *w = e->object;
     TRACE(0, i, n);
@@ -242,6 +296,24 @@ static void set_param_now(AEffect *e, int32_t i, float n) {
     int nudge = 0;
     if (popup_set(w->open, i, n)) {
         if (w->open[i] > 0.5f) popup_close_others(w->open, w->holdFrames, i);   /* one list at a time */
+        tell_popups(w);
+        return;
+    }
+    if (reset_is(i)) {
+        /* The skin's Toggle Switch sends 1; the host is told it rests again next block (holdFrames), so the next double
+         * tap sends 1 again (and MPC's REDO of a reset resets again). It rests at 0 and RESET_REST in turn: MPC's UNDO
+         * sets the trigger back to what it read before the tap, and sends nothing when that is what it reads now (a
+         * Force, 2026-12-02: with a rest of 0 every time, UNDO never reached the plugin). So a low value other than the
+         * rest last reported is UNDO; the same one is an echo of the report. */
+        if (n > 0.5f) {
+            reset_to_default(w, p->reset_of);
+            w->reset_rest[i] = w->reset_rest[i] > 0.5f * RESET_REST ? 0.0f : RESET_REST;
+            w->hold_to[i] = w->reset_rest[i];
+            w->holdFrames[i] = 1;
+        } else if (fabsf(n - w->reset_rest[i]) > 0.5f * RESET_REST) {
+            w->reset_rest[i] = n > 0.5f * RESET_REST ? RESET_REST : 0.0f;
+            undo_reset(w, p->reset_of);
+        }
         return;
     }
     if (p->step_target >= 0) {
@@ -348,6 +420,7 @@ static void set_param_now(AEffect *e, int32_t i, float n) {
     eng_set(w, PARAMS[i].key, buf);
     if (PARAMS[i].momentary && n > 0.5f) w->holdFrames[i] = PARAMS[i].hold_ms > 0 ? (int)(PARAMS[i].hold_ms * 44.1f) : 1;
     if (!nudge) popup_picked(w->open, w->holdFrames, i);   /* a list pick closes it; a Q-Link nudge doesn't */
+    tell_popups(w);
     /* No UpdateDisplay for a plain host write: the host knows the value it sent, and MPC answers every UpdateDisplay by
      * rebuilding its parameter screen, so asking on each write (each automation step, each Q-Link event) left Q-Links
      * unable to move a param on the track's automation screen (docs/NOTES.md, 2026-10-21). Polled readouts see the
@@ -479,8 +552,9 @@ static void housekeeping(AEffect *e, int32_t n) {
     /* A trigger param (e.g. Generate) fired: tell the host it is back to 0 so
      * buttons bound to it drop their highlight. Done here, not inside
      * setParameter, so the host is not re-entered from its own call. */
-    for (int i = 0; i < NPARAMS; i++)
-        if (w->holdFrames[i] > 0 && (w->holdFrames[i] -= n) <= 0) { w->holdFrames[i] = 0; w->master(&w->fx, audioMasterAutomate, i, 0, 0, 0.0f); }
+    for (int i = 0; i < NPARAMS; i++) {
+        if (w->holdFrames[i] > 0 && (w->holdFrames[i] -= n) <= 0) { w->holdFrames[i] = 0; w->master(&w->fx, audioMasterAutomate, i, 0, 0, w->hold_to[i]); }
+    }
     for (int i = 0; i < NPARAMS; i++)
         if (w->changed[i]) { w->changed[i] = 0; w->master(&w->fx, audioMasterAutomate, i, 0, 0, get_norm(w, i)); }
     /* Text params are polled, not only read after a screen tap, because MIDI alone can change them (a pad plays
@@ -528,7 +602,7 @@ static void housekeeping(AEffect *e, int32_t n) {
             /* report what the engine changed by itself, so the host moves controls and re-evaluates
              * IndexedEnabling (when= panels), not only text */
             for (int i = 0; i < NPARAMS; i++) {
-                if (PARAMS[i].momentary || popup_is(i) || PARAMS[i].string_display) continue;
+                if (PARAMS[i].momentary || popup_is(i) || reset_is(i) || PARAMS[i].string_display) continue;
                 float v = get_norm(w, i);
                 if (fabsf(v - w->last_norm[i]) > 1e-4f) { w->last_norm[i] = v; w->master(&w->fx, audioMasterAutomate, i, 0, 0, v); }
             }
@@ -619,7 +693,7 @@ static void process(AEffect *e, float **in, float **out, int32_t n) { (void)in; 
  * the host hears about it from housekeeping(), at most every 1024 frames per control, so the screen follows without a
  * flood. Returns 1 when the message was used here (it then doesn't go to the engine). */
 static void cc_set(wrap_t *w, int i, float n) {
-    if (i < 0 || i >= NPARAMS || popup_is(i)) return;
+    if (i < 0 || i >= NPARAMS || popup_is(i) || reset_is(i)) return;
     const param_t *p = &PARAMS[i];
     if (p->nopts > 1) n = roundf(clamp01(n) * (p->nopts - 1)) / (p->nopts - 1);
     else if (p->int_display && p->max > p->min) n = roundf(clamp01(n) * (p->max - p->min)) / (p->max - p->min);
@@ -685,7 +759,7 @@ static void set_program(wrap_t *w, int idx) {
     const param_t *pp = &PARAMS[PROG_PARAM];
     snprintf(buf, sizeof buf, "%d", pp->nopts > 1 ? idx : (int)lroundf(pp->min) + idx);
     eng_set(w, pp->key, buf);
-    for (int i = 0; i < NPARAMS; i++) w->changed[i] = !popup_is(i);   /* a preset may change anything */
+    for (int i = 0; i < NPARAMS; i++) w->changed[i] = !popup_is(i) && !reset_is(i);   /* a preset may change anything */
 #endif
     w->need_update_display = 1;
 }
@@ -797,6 +871,7 @@ static intptr_t dispatcher(AEffect *e, int32_t op, int32_t idx, intptr_t v, void
         memcpy(w->chunk, p, v);
         w->chunk[v - 1] = 0;
         __atomic_store_n(&w->has_pend0, 0, __ATOMIC_RELEASE);   /* a restore sets parameter 0 too */
+        memset(w->reset_n, 0, sizeof w->reset_n);              /* resets of another sound: nothing to undo */
         eng_set(w, "state", w->chunk);
         return 1;
     }

@@ -577,6 +577,76 @@ VST2, NOTES.md "Native picker"), this native overlay only needs the bound `Data`
 — no `effGetParameterProperties`/value-list dependency — so it plausibly worked as shipped the whole time.
 ROADMAP's "Native overlays" item resolved for `KnobOverlay`.
 
+**Double tap to reset: `"double_tap": "reset"` (2026-11-30; reported working on a Force 2026-12-01, SurgeXXL: a double tap resets the control).** MPC's knob overlay has no
+reset of its own, and the skins on hand use no reset action: their touch handlers are only `Q-Link`, `Show Overlay`,
+`Toggle Switch` and `Focus Lost`. So the reset goes through the popup's route (a `Toggle Switch` on a hidden wrapper-only
+param, reported back to 0 from the next block, as `<key>__open` closes): the knob/slider definition's Double Click is a
+`Toggle Switch` on a second handle, `Reset`, mapped to `<key>__reset`; the wrapper sets `<key>` to the engine's
+`get_param("<key>_default")` (else params.json's default) and reports it with `audioMasterAutomate`. Host test
+(`tools/host_test.c`) passes on `poc/inputprobe` with the option on; SurgeXXL builds with it (113 triggers, 566 params).
+To check on a device: that a Toggle Switch on a named non-`Data` handle fires (the same unverified shape as a popup's
+`wheel=1` field), that each double tap resets (not every other one), and whether the first tap's touch moves the value
+before the reset.
+
+**MPC's UNDO and a plugin's parameters (a Force, 2026-12-02, user report; the wrapper's part offline the same day).**
+UNDO takes back a parameter change made by a tap on the skin or by a Q-Link, the plugin's own option buttons too
+(SurgeXXL's OSC 1 / 2 / 3, which changes nothing in the sound). It did not take back a double-tap reset: the screen
+said "Undo: Set Plugin Parameter" and "Plugin 001: Osc Param 1 Reset", the name of the hidden `<key>__reset` trigger,
+and the value stayed at its default. So MPC records what the skin or a Q-Link set (the trigger, 0 to 1), and not
+what the plugin reports itself with `audioMasterAutomate` (the control's new value). The wrapper now keeps the value
+each control had before its last resets (`RESET_UNDO` of them) and treats a 0 for `<key>__reset` that comes
+`RESET_ECHO` (0.75 s) or more after the reset (MPC's echo of the 0 it is told comes at once) as UNDO: that value comes
+back. A 1 again (REDO) resets again. Loading a chunk forgets the values. `tools/host_test.c` checks it.
+**Follow-up the same day (a Force, SurgeXXL's log of every set of its pick mode parameters): MPC sends nothing for an
+UNDO that would not change the value.** A tap, then three UNDOs: the log had the taps and nothing else. The plugin had
+reported each trigger back at 0, the value MPC had read before the tap, so UNDO had no change to make. MPC never echoed
+those reports either (no set of 0 after any tap), so the 0.75 s window above was answering a question MPC doesn't ask.
+And a skin trigger button sent 1 twice per tap, a fifth of a second apart: the framework's `Toggle Switch` action and
+the `Button` itself both set it (a radio button with only a `Q-Link` action, as a list cell or SurgeXXL's tap plates,
+sent once). Now (offline): a `"<key>__reset"` rests at 0 and `RESET_REST` (0.25) in turn, one after each reset, so its
+value before a tap always differs from the one after; a low value other than the last rest reported is UNDO, the same
+one an echo. SurgeXXL's pick mode does the same in its engine (its triggers are not `momentary`: the engine reports
+them, at 0 or 0.25; its lists and tap plates at 0 or an extra last option), and its buttons have only the `Q-Link`
+action. To check on a device: that UNDO and REDO now arrive. A tap within the time the plugin shows a pressed look
+(SurgeXXL's plates: a quarter second) has that look's value as MPC's before-value, so its UNDO arrives as a tap.
+On the device (later the same day) UNDO of SurgeXXL's routings then worked. A slip on the way: a radio `Button` sends
+`buttonId / (numButtonsInGroup - 1)`, so a group one short of the parameter's option count (the plates after their
+parameter gained an option) sends a value between two options, which the wrapper settles toward the move: every other
+tap picked the next option, depending on whether the value rested below or above. SurgeXXL's build now checks every
+radio group against its parameter's option count.
+
+**The data wheel follows MPC's focus, which a skin hides (a Force, 2026-12-02, user report).** A tap gives the tapped
+component MPC's focus (`acceptsHWFocus: Yes`), and the data wheel then turns its parameter; a push of the wheel opens
+MPC's value overlay for it, or, on a popup field, the field's list (the wheel can't step through that list: its cells
+are buttons). Nothing on screen says which component has it, because `_focus()` in `shadow_skin.py` makes the ring
+transparent (see "The orange box on a control" below), and the framework gives the focus to buttons as well: in
+SurgeXXL a push after a tap on the MOD triangle (a popup field) opened its list again, and a tap on CLEAR would take
+the wheel from the DEPTH knob next to it. SurgeXXL's `panel_art.py` (offline, the same day) now gives the focus only to
+film-strip knobs, sliders, faders and popup fields, and draws the Focus ring (3 px, orange) around the control's own
+art. Not in the framework yet. **A visible Focus takes the touches (a Force, 2026-12-03):** with the ring as the last
+subcomponent (over the opaque film strip, so it showed), the ring appeared on the first touch and from then on a drag
+on the focused knob or slider did nothing. So the ring stays the first subcomponent, under the art, and is 4 px bigger
+than the art all round so that it shows outside it (offline; to check on the device). To check on a device: that
+the ring shows and moves with taps, and that a tap on a button with `acceptsHWFocus: No` leaves the wheel where it was.
+Also seen: a value set to exactly 0 through the overlay is whatever the engine makes of 0 (Surge deletes a routing
+at depth 0, so the overlay could never cross into negative depths; SurgeXXL now keeps it).
+
+**An engine told when a popup list opens: `mpc_engine_popup()` (2026-12-01, offline; on a Force 2026-12-02).** A weak
+symbol in `wrapper/engine.h`, as `mpc_engine_changed()` is: the wrapper calls it with the listed option parameter's key
+whenever a `<key>__open` flag changes (a tap on the field, a pick, another list opening). SurgeXXL uses it for marks on
+the open list's cells: they are its own option parameters, which it keeps Off while no list is open and reports through
+`mpc_engine_changed()` as the list opens and closes. That way each mark needs one `IndexedEnabling` handle; no skin here
+gives a component two of them, and nobody knows whether MPC would AND them. On a Force (user report, 2026-12-02) the
+marks showed as meant, but a marked cell could not be picked: see the next entry.
+
+**A picture over a button takes its tap, even with `ignoreMousePresses` (a Force, 2026-12-02, user report).** SurgeXXL's
+first source-list marks were cell-sized pictures (a local definition holding one `Image`, no actions,
+`"ignoreMousePresses": true`) placed over the list's option buttons: on the Force a tap on a marked cell did nothing,
+an unmarked one picked its source. So don't count on `ignoreMousePresses` to let a touch through; to show something over
+a control and keep it tappable, make the overlay a copy of the control (SurgeXXL: a button of the same radio group,
+the cell with its mark drawn in, shown by the mark's `IndexedEnabling`). The other way round it is useful: a picture
+blocks the taps of what is under it (SurgeXXL's hatched veil over a control pick mode can't route to).
+
 **`NumericOverlay`: not a real overlay name (tested 2026-09-25, "Maze Skin Test").** Patched the already-
 installed test skin's knob actions from `Show Overlay "knob overlay"` to `Show Overlay "numeric overlay"`
 (every knob, reverted after) and tried it on a real device: a blank black overlay panel appears with no
@@ -1540,3 +1610,12 @@ The aarch64 zip has not been run on a Gen2 device.
 - 0.3.1 (host tests only): the unit is written through a bind mount of `/` (under any overlay); `status` reports `partial reason=bootstrap-missing` when the root filesystem lacks it. Tests: `test_the_bootstrap_lands_in_the_root_filesystem_under_a_usr_overlay` (fails on 0.3.0), `test_status_reports_a_bootstrap_that_only_an_overlay_holds`. **Device-verified 2026-10-22 (tester's Force, USB flash drive as the exec drive):** 0.3.0 removed with its uninstaller, 0.3.1 installed from the installer app (0.5.5 with a test catalog via `--catalog`), two reboots without manual starts: the exec mount came up and plugins loaded from the drive both times.
 - **0.3.2 (2026-10-22, offline):** the tester then found the internal-bay SSD (`/media/Force SSD`, exFAT, `noexec`) was never picked up: `noexec_drives()` only printed the USB stick. Cause: BusyBox awk treats the backslash in `[^\/]` as a literal, so `/media/Force\040SSD` failed `^\/media\/[^\/]+$`. gawk and mawk accept it, which is why the host tests (with a "SSD - Force" drive) passed. Reproduced and fixed with `busybox:1.36` in Docker (the pattern is now the string `"^/media/[^/]+$"`); a test rejects `[^\/]` in the script. `drive_exec` (replaced, kept for uninstalls) still has the old pattern.
 - **In-place update (2026-10-22, offline):** the installer app only runs the current script, which refused an installed 0.3.0/0.3.1 (`unsupported reason=other-version`), so users had to uninstall over SSH. 0.3.2 now reports those as `state=old-patch supported=1` (the app shows "Older version applied" with Apply and Undo), and `install`/`uninstall` remove them with their own `/etc/auto-exec/uninstall.sh` first. Unknown versions are still refused. Test: `test_an_older_version_is_updated_in_place` installs the real 0.3.0 and 0.3.1 scripts from git history (CI now checks out with `fetch-depth: 0`). Not yet run on a device.
+
+## 2026-12-09: MPC doesn't tell a plugin which control has focus (virtual Live III, MPC OS 3.10.1)
+A tap on a control that only focuses it (the orange frame; the data wheel then turns it) makes no host call at all. Checked
+with a probe build of SurgeXXL (aarch64) that counted every dispatcher opcode and every `getParameter`, per parameter,
+in 2-second windows: focusing Filter 1 Cutoff, then Resonance, then a knob changed nothing against the idle windows.
+While a plugin page is open MPC reads the value (`getParameter`) and value text (`effGetParamDisplay`) of parameters
+0-15 only, evenly (about 50 and 12 times a second each), and every parameter's name (`effGetParamName`) at a steady
+rate, whatever is focused. So a plugin can't act on focus; it sees a control only when the
+control's value changes (a drag, the data wheel, a Q-Link, UNDO). Not yet repeated on a Force or a real Live III.

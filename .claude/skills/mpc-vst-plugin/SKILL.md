@@ -176,6 +176,9 @@ Parameter entries feeding `gen_vst.py` (`tools/params.py` format) can carry:
   on each one, which broke Q-Links on the automation screen (NOTES 2026-10-21). Polled readouts catch up within 100 ms.
   A param that other unpolled text depends on (a machine selector behind `dynamic_name` labels, a `"poll": false`
   readout bound with `get=`) takes `"refresh_display": true` to ask for one on its writes. `step_of` buttons always ask.
+- `vst.json` `"double_tap": "reset"`: a double tap on a knob or slider resets it (engine `get_param("<key>_default")`, else
+  params.json's default) through a hidden `<key>__reset` param per control; Enter still opens the overlay; `"reset": false`
+  on a param opts it out. Without it, a double tap opens MPC's knob overlay as before.
 - `vst.json`'s `"tile"` (a 270x110 PNG) becomes `Plugin Skins/browser_images/soundsmode.png` plus
   `Presets/0000-Default.xpl` in the skin folder (`tools/xpl.py`): the Sounds > INSTRUMENTS browser draws the
   artwork and a tap opens the plugin. MPC indexes `Presets/` at startup, so a new preset file needs a restart.

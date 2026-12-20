@@ -125,6 +125,8 @@ CONTROL_KINDS = ("knob", "slider_v", "slider_h", "toggle", "button", "enum_h", "
                  "popup", "meter")
 LOOK_DEFAULTS = {}         # top-level <group>_<attr>= lines (skin_assets.py), set by apply_theme()
 OPEN_SUFFIX = "__open"     # popup: hidden wrapper-only param, 1 while the option list is shown
+RESET_SUFFIX = "__reset"   # vst.json "double_tap": "reset": hidden wrapper-only trigger, a double tap resets the control
+RESET_KINDS = ("knob", "slider_v", "slider_h")
 POP_ROW, POP_GAP, POP_PAD = 40, 2, 6
 THEME_KEYS = {"bg": "PLATE", "ink": "INK", "ink_dim": "INK_DIM", "accent": "ACCENT", "accent_hi": "ACCENT_HI",
               "seg_active": "SEG_ON", "seg_inactive": "SEG_OFF", "seg_active_tx": "SEG_ON_TX",
@@ -385,6 +387,29 @@ def popup_params(layout_path, params):
                 extra.append({"key": w["key"] + OPEN_SUFFIX, "name": "%s List" % src.get("name", w["key"]),
                               "type": "enum", "options": ["Closed", "Open"], "default": 0, "popup_of": w["key"]})
                 have.add(w["key"] + OPEN_SUFFIX)
+    return extra
+
+
+def reset_params(layout_path, params):
+    """vst.json "double_tap": "reset": one hidden "<key>__reset" trigger per knob or slider in the layout (one per key, however
+    many pages show it), to append after popup_params(). A double tap on the control sets it (Toggle Switch on a second
+    handle, "Reset"); the wrapper then sets <key> to its default and reports the trigger back to 0. Skipped: a param with
+    "reset": false (a list position such as a wavetable or patch number, where the default means nothing), a trigger or
+    text param, and a control on a param that is itself hidden."""
+    have = {p["key"] for p in params}
+    by_key = {p["key"]: p for p in params}
+    extra = []
+    for tab in parse_layout(layout_path)[0]:
+        for w in tab["widgets"]:
+            src = by_key.get(w.get("key"))
+            if w["kind"] not in RESET_KINDS or not src or w["key"] + RESET_SUFFIX in have:
+                continue
+            if src.get("reset") is False or src.get("momentary") or src.get("display") == "string" or "popup_of" in src \
+                    or "reset_of" in src:
+                continue
+            extra.append({"key": w["key"] + RESET_SUFFIX, "name": "%s Reset" % src.get("name", w["key"]),
+                          "type": "enum", "options": ["Off", "Reset"], "default": 0, "reset_of": w["key"]})
+            have.add(w["key"] + RESET_SUFFIX)
     return extra
 
 
@@ -758,6 +783,13 @@ def build(layout_path, params, skin_dir, art_bin, png_from_ppm):
         if oi is None:
             raise SystemExit("layout: when=%s: %r is not one of %s" % (w["when"], o, ",".join(opts)))
         return "IndexedEnabling/%d/%d/Parameter %d" % (oi, len(opts), index[k])
+    def double_tap(w):
+        """(Double Click action, definition-key suffix, extra handles) for a knob or slider: reset when the control has
+        a "<key>__reset" param (vst.json "double_tap": "reset"), else MPC's value overlay"""
+        ri = index.get(w["key"] + RESET_SUFFIX)
+        if ri is None:
+            return _action("Double Click", "Show Overlay", "knob overlay"), "", None
+        return _action("Double Click", "Toggle Switch", handle="Reset"), "_rst", {"Reset": ri}
     base_dir = os.path.dirname(os.path.abspath(layout_path))
     html = os.path.basename(art_bin).startswith("html_art")
     for tab in tabs_in:
@@ -913,16 +945,16 @@ def build(layout_path, params, skin_dir, art_bin, png_from_ppm):
                 bw_, bh_ = w.get("bw") or 4 * s_, max(s_, w.get("bh") or s_)
                 radii.add((r, lid))
                 vs_ = float(w.get("vs") or 30)
-                key = "shKnobSide%d%s_v%d_%dx%d" % (r, sfx, vs_, bw_, bh_)
-                defs.setdefault(key, _local(key, [_action("Mouse Down", "Q-Link"),
-                                                  _action("Double Click", "Show Overlay", "knob overlay"),
+                dbl, dsfx, dext = double_tap(w)
+                key = "shKnobSide%d%s_v%d_%dx%d%s" % (r, sfx, vs_, bw_, bh_, dsfx)
+                defs.setdefault(key, _local(key, [_action("Mouse Down", "Q-Link"), dbl,
                                                   _action("Enter Pressed", "Show Overlay", "knob overlay")], [
                     _focus(bw_, bh_),
                     _sub("Knob", {"version": 5, "knobType": "FilmStrip", "filmStrip": "sh_knob_r%d%s.png" % (r, sfx),
                                   "numFrames": ROT_FRAMES, "invert": False, "dragOrientation": "Vertical",
                                   "handleName": "Data"}, _bounds(0, (bh_ - s_) // 2, s_, s_), "Knob"),
                     _value_label(s_ + 4, 0, bw_ - s_ - 8, bh_, vs_, w.get("ink") or INK)]))
-                kids.append(_placed(key, name, i, w["cx"] - bw_ // 2, w["cy"] - bh_ // 2, bw_, bh_))
+                kids.append(_placed(key, name, i, w["cx"] - bw_ // 2, w["cy"] - bh_ // 2, bw_, bh_, extra=dext))
             elif kind == "knob":
                 r = w["r"]
                 s, cw = 2 * r + 10, max(round(130 * LABEL_SCALE) if SCALE_NAMES else 130, 2 * r + 10)   # value label width; LFO knobs sit 138 px apart
@@ -942,10 +974,10 @@ def build(layout_path, params, skin_dir, art_bin, png_from_ppm):
                 ch = value_y + value_h + 6
                 radii.add((r, lid))
                 ink, dim = w.get("ink") or INK, w.get("ink_dim") or INK_DIM   # per-control label colours (ink=, ink_dim=)
+                dbl, dsfx, dext = double_tap(w)
                 key = "shKnob%d%s%s%s" % (r, sfx, ("_ls%g" % LABEL_SCALE) if LABEL_SCALE != 1.0 else "",
-                                          "_c%s%s" % (ink, dim) if (ink, dim) != (INK, INK_DIM) else "") + text_sfx(w, cw)
-                defs.setdefault(key, _local(key, [_action("Mouse Down", "Q-Link"),
-                                                  _action("Double Click", "Show Overlay", "knob overlay"),
+                                          "_c%s%s" % (ink, dim) if (ink, dim) != (INK, INK_DIM) else "") + text_sfx(w, cw) + dsfx
+                defs.setdefault(key, _local(key, [_action("Mouse Down", "Q-Link"), dbl,
                                                   _action("Enter Pressed", "Show Overlay", "knob overlay")], [
                     _focus(cw, ch),
                     _sub("Knob", {"version": 5, "knobType": "FilmStrip", "filmStrip": "sh_knob_r%d%s.png" % (r, sfx),
@@ -959,7 +991,7 @@ def build(layout_path, params, skin_dir, art_bin, png_from_ppm):
                                                                "case": "Upper Case"},
                                    "type": "Value", "handleName": "Data"},
                          _bounds(0, value_y, cw, value_h), "Value")]))
-                kids.append(_placed(key, name, i, w["cx"] - cw // 2, w["cy"] - s // 2, cw, ch))
+                kids.append(_placed(key, name, i, w["cx"] - cw // 2, w["cy"] - s // 2, cw, ch, extra=dext))
             elif kind == "toggle" and lk:
                 tw, th = skin_assets.toggle_size(w, lk)
                 nn = w.get("ns") == 0   # ns=0: no name label, the box is just the picture
@@ -1048,9 +1080,9 @@ def build(layout_path, params, skin_dir, art_bin, png_from_ppm):
                 name_y = sh_ + 2
                 value_y = name_y + name_h + (2 if name_h else 0)
                 ch = value_y + value_h + 6
-                key = "shSlider_%s_%dx%d%s%s" % ("v" if vert else "h", sw_, sh_, sfx, text_sfx(w, cw))
-                defs.setdefault(key, _local(key, [_action("Mouse Down", "Q-Link"),
-                                                  _action("Double Click", "Show Overlay", "knob overlay"),
+                dbl, dsfx, dext = double_tap(w)
+                key = "shSlider_%s_%dx%d%s%s%s" % ("v" if vert else "h", sw_, sh_, sfx, text_sfx(w, cw), dsfx)
+                defs.setdefault(key, _local(key, [_action("Mouse Down", "Q-Link"), dbl,
                                                   _action("Enter Pressed", "Show Overlay", "knob overlay")], [
                     _focus(cw, ch),
                     _sub("Knob", {"version": 5, "knobType": "FilmStrip", "filmStrip": img + ".png",
@@ -1059,7 +1091,7 @@ def build(layout_path, params, skin_dir, art_bin, png_from_ppm):
                                   "handleName": "Data"}, _bounds((cw - sw_) // 2, 0, sw_, sh_), "Slider"),
                     ] + ([_name_label(0, name_y, cw, name_h, nfont, INK)] if name_h else []) + [
                     _value_label(0, value_y, cw, value_h, vfont, INK_DIM)]))
-                kids.append(_placed(key, name, i, w["cx"] - cw // 2, w["cy"] - sh_ // 2, cw, ch))
+                kids.append(_placed(key, name, i, w["cx"] - cw // 2, w["cy"] - sh_ // 2, cw, ch, extra=dext))
             elif kind == "meter" and lk and lk.get("look") == "native":
                 # EXPERIMENTAL, unverified (docs/ROADMAP.md "A native Meter component"): a real Meter component
                 # instead of a Knob/FilmStrip pretending to be one. inactiveImage is the constant background;

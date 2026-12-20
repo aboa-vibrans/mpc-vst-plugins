@@ -65,6 +65,9 @@ for the pattern). This applies to every future port, not just ones that hit the 
       tells the host as it does for a MIDI CC (at most every 1024 frames per control; an option list also gets an
       UpdateDisplay), so the screen follows, and nothing is polled. Nothing to set in vst.json
       (`poc/selfset` is the test engine).
+- [ ] Optional: an engine that shows something over an open popup list (marks on its options) can define
+      `mpc_engine_popup()` (`wrapper/engine.h`): it is told the listed parameter's key as the list opens and closes
+      (NOTES.md 2026-12-01; SurgeXXL's MOD source list is the example).
 - [ ] Never hardcode `/sdcard/...` in an engine. Set `"defines": {"MODULE_SUBDIR": "\"engine\""}` in vst.json and
       the wrapper passes `<dir of the .so>/engine` to `create()`, found at runtime with `dladdr` (`wrapper/plugin_dir.h`,
       also usable directly via `mpc_plugin_dir()`), so the plugin works from `/sdcard/Synths`, `/media/*/Synths` or anywhere
@@ -137,6 +140,13 @@ for the pattern). This applies to every future port, not just ones that hit the 
       `"poll": false` readout bound with `get=`): put `"refresh_display": true` on that selector. A plain host write
       no longer asks MPC for an UpdateDisplay (NOTES.md 2026-10-21). Test Q-Links on track edit → automation, not only
       on the plugin screen: that screen takes a different host path.
+- [ ] Double tap: by default a knob or slider opens MPC's value overlay. vst.json `"double_tap": "reset"` makes it set the
+      control back to its default instead (Enter still opens the overlay), as most music software does on a double click:
+      one hidden `<key>__reset` param per knob/slider, after the popups' (`shadow_skin.reset_params`). The default is the
+      engine's `get_param("<key>_default")` (in the param's own units) when it answers, else params.json's `"default"`;
+      `"reset": false` on a param keeps the overlay (a list position: a patch or wavetable number). Works on a Force
+      (NOTES.md 2026-12-01). MPC's UNDO of a reset brings the value back (the wrapper keeps it, and the trigger rests at 0 and
+      0.25 in turn so that UNDO has a change to send; offline-tested, NOTES.md 2026-12-02).
 - [ ] Option lists and `"display": "int"` params step one option or whole number per Q-Link event and per data wheel
       click (`settle()`). If a short one races by under a Q-Link, `"qlink_ticks": N` on that param (opt-in, off by default)
       counts N events per step: 6 suited a 9-option list on a Key 37. It costs N wheel clicks per step too, and on a Force

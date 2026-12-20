@@ -21,10 +21,11 @@ typedef struct { int32_t n; intptr_t r; void* ev[2]; } EV;
 extern AEffect* VSTPluginMain(cb);
 
 static int automated[NPARAMS > 0 ? NPARAMS : 1], fails, updates;   /* updates: audioMasterUpdateDisplay calls */
+static float reported[NPARAMS > 0 ? NPARAMS : 1];                   /* the value each param was last reported at */
 static double ti[16];                    /* VstTimeInfo: [3] ppqPos, [4] tempo, flags = ((int32_t *)&ti[8])[5] */
 static int32_t ti_flags = 1 << 10;       /* tempo valid; transport_tests() adds playing (1 << 1) and ppq valid (1 << 9) */
 static intptr_t host(AEffect*e,int32_t op,int32_t i,intptr_t v,void*p,float o){
-    if (op == 0 && i >= 0 && i < NPARAMS) automated[i]++;
+    if (op == 0 && i >= 0 && i < NPARAMS) automated[i]++, reported[i] = o;
     if (op == 42) updates++;
     if (op == 7) { ti[4] = 120.0; ((int32_t*)&ti[8])[5] = ti_flags; return (intptr_t)ti; }
     return 0;
@@ -328,7 +329,7 @@ static void program_tests(AEffect *a) {
  * wrapper holds a host set of parameter 0 until the next block and drops a pair that ends where it started. */
 static int toggle_skip(int i) {
     const param_t *p = &PARAMS[i];
-    if (p->momentary || p->step_target >= 0 || p->popup_of >= 0 || p->string_display) return 1;
+    if (p->momentary || p->step_target >= 0 || p->popup_of >= 0 || p->reset_of >= 0 || p->string_display) return 1;
 #ifdef PLUG_LIVE_COUNT
     for (int k = 0; k < PLUG_LIVE_COUNT; k++) if (PLUG_LIVE[k] == i) return 1;
 #endif
@@ -386,7 +387,7 @@ int main(void) {
     for (int i = 0; i < NPARAMS; i++) {
         const param_t *p = &PARAMS[i];
         if (cont < 0 && !p->nopts && !p->momentary && !p->string_display && p->step_target < 0 && p->max > p->min) cont = i;
-        if (en < 0 && p->nopts > 2 && !p->momentary && p->popup_of < 0) en = i;
+        if (en < 0 && p->nopts > 2 && !p->momentary && p->popup_of < 0 && p->reset_of < 0) en = i;
         if (pop < 0 && p->popup_of >= 0) pop = i;
     }
     if (cont >= 0) {
@@ -499,6 +500,50 @@ int main(void) {
             CHECK(a->getP(a, pop2) > 0.5f && a->getP(a, pop) < 0.5f, "opening a second popup closes the first (%s, %s)", PARAMS[pop].key, PARAMS[pop2].key);
             a->setP(a, pop2, 0); run(a, 1);
         }
+    }
+
+    /* vst.json "double_tap": "reset": a "<key>__reset" trigger puts its control back to the default and reads 0 again */
+    for (int r = 0; r < NPARAMS; r++) {
+        int t = PARAMS[r].reset_of;
+        if (t < 0) continue;
+        float away = PARAMS[t].def < 0.5f ? 0.9f : 0.1f;
+        if (PARAMS[t].nopts > 1) away = PARAMS[t].def < 0.5f ? 1.0f : 0.0f;
+        a->setP(a, t, away); run(a, 1);
+        float before = a->getP(a, t);
+        a->setP(a, r, 0); run(a, 1);
+        CHECK(fabsf(a->getP(a, t) - before) < 1e-4f, "%s = 0 leaves %s as it was", PARAMS[r].key, PARAMS[t].key);
+        memset(automated, 0, sizeof automated);
+        a->setP(a, r, 1); run(a, 1);
+        CHECK(fabsf(a->getP(a, t) - before) > 1e-4f, "%s puts %s back to its default (%.3f -> %.3f)", PARAMS[r].key,
+              PARAMS[t].key, before, a->getP(a, t));
+        CHECK(automated[t] >= 1, "the reset of %s is reported to the host", PARAMS[t].key);
+        /* it rests at a value other than before the tap (MPC's UNDO sends only a change): 0, then RESET_REST in turn */
+        float rest = reported[r];
+        CHECK(rest > 0.f && rest < 0.5f && automated[r] == 1 && fabsf(a->getP(a, r) - rest) < 1e-6f,
+              "%s rests at %g (not 0: UNDO must change it) and tells the host once", PARAMS[r].key, rest);
+        /* MPC's echo of that report changes nothing; UNDO sets the trigger back to what it read before (0) and brings
+         * the value from before back; REDO (1 again) resets again */
+        float def = a->getP(a, t);
+        a->setP(a, r, rest); run(a, 1);
+        CHECK(fabsf(a->getP(a, t) - def) < 1e-4f, "an echo of %s's rest leaves %s at its default", PARAMS[r].key, PARAMS[t].key);
+        a->setP(a, r, 0); run(a, 1);
+        CHECK(fabsf(a->getP(a, t) - before) < 1e-3f, "UNDO (%s back to 0) puts %s back (%.3f, want %.3f)", PARAMS[r].key,
+              PARAMS[t].key, a->getP(a, t), before);
+        a->setP(a, r, 0); run(a, 1);
+        CHECK(fabsf(a->getP(a, t) - before) < 1e-3f, "an echo of UNDO's 0 changes nothing");
+        a->setP(a, r, 1); run(a, 1);
+        CHECK(fabsf(a->getP(a, t) - def) < 1e-4f, "REDO (%s = 1) resets %s again", PARAMS[r].key, PARAMS[t].key);
+        CHECK(fabsf(reported[r] - rest) < 1e-6f, "after REDO %s rests at %g again (%g)", PARAMS[r].key, rest, reported[r]);
+        /* two resets in a row, two UNDOs: each rest differs from the one before, so each UNDO arrives */
+        a->setP(a, t, away); run(a, 1);
+        float mid = a->getP(a, t);
+        a->setP(a, r, 1); run(a, 1);
+        CHECK(reported[r] < 1e-6f, "a second reset rests at 0 (%g)", reported[r]);
+        a->setP(a, r, rest); run(a, 1);
+        CHECK(fabsf(a->getP(a, t) - mid) < 1e-3f, "UNDO of the second reset (back to %g) puts %s back", rest, PARAMS[t].key);
+        a->setP(a, r, 0); run(a, 1);
+        CHECK(fabsf(a->getP(a, t) - before) < 1e-3f, "UNDO of the first (back to 0) puts %s back too", PARAMS[t].key);
+        break;
     }
 
     ME m = {1, sizeof(ME), 0, 0, 0, 0, {0x90, 60, 100, 0}}; EV ev = {1, 0, {&m, 0}};

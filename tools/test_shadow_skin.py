@@ -197,6 +197,46 @@ class BuildAttrs(unittest.TestCase):
         self.assertEqual([k for k in defs if k.startswith("shKnob")], ["shKnob30_ls%g" % shadow_skin.LABEL_SCALE])
 
 
+class DoubleTapReset(BuildAttrs):
+    """vst.json "double_tap": "reset": a hidden "<key>__reset" trigger per knob/slider, bound to Double Click."""
+    LAYOUT = ("[tab T]\nknob cx=200 cy=300 r=30 key=a\nslider_v cx=400 cy=300 w=40 h=200 key=b\n"
+              "knob cx=600 cy=300 r=30 key=c\ntoggle cx=800 cy=300 key=d\n[tab U]\nknob cx=200 cy=300 r=30 key=a\n")
+
+    def setUp(self):
+        self.PARAMS = [dict(p) for p in BuildAttrs.PARAMS]
+        self.PARAMS[2]["reset"] = False
+        d = tempfile.mkdtemp()
+        self.lp = os.path.join(d, "layout.conf")
+        open(self.lp, "w").write(self.LAYOUT)
+
+    def test_one_trigger_per_resettable_key(self):
+        extra = shadow_skin.reset_params(self.lp, self.PARAMS)
+        self.assertEqual([(p["key"], p["reset_of"]) for p in extra], [("a__reset", "a"), ("b__reset", "b")])
+
+    def test_double_click_resets_where_there_is_a_trigger(self):
+        self.PARAMS = self.PARAMS + shadow_skin.reset_params(self.lp, self.PARAMS)
+        defs, _ = self.build(self.LAYOUT)
+        ri = {p["key"]: i for i, p in enumerate(self.PARAMS)}
+
+        def dbl(d):
+            return [a for a in d["actions"] if a["onAction"] == "Double Click"][0]
+        ka = [v for k, v in defs.items() if k.startswith("shKnob") and k.endswith("_rst")]
+        kc = [v for k, v in defs.items() if k.startswith("shKnob") and not k.endswith("_rst")]
+        sb = [v for k, v in defs.items() if k.startswith("shSlider") and k.endswith("_rst")]
+        self.assertEqual((len(ka), len(kc), len(sb)), (1, 1, 1))
+        self.assertEqual((dbl(ka[0])["handler"], dbl(ka[0])["handleName"]), ("Toggle Switch", "Reset"))
+        self.assertEqual(dbl(kc[0])["handler"], "Show Overlay")   # "reset": false keeps the overlay
+        for a in ka[0]["actions"]:
+            if a["onAction"] == "Enter Pressed":
+                self.assertEqual(a["handler"], "Show Overlay")
+        placed = [c for c in defs["T|T"]["componentsData"] if c["componentData"]["name"] == "a"][0]
+        self.assertIn({"key": "Reset", "value": "Parameter %d" % ri["a__reset"]}, placed["handle remapping"]["map"])
+
+    def test_without_triggers_nothing_changes(self):
+        defs, _ = self.build(self.LAYOUT)
+        self.assertFalse([k for k in defs if k.endswith("_rst")])
+
+
 class StockStrips(unittest.TestCase):
     """Slider and meter filmstrips as stock skins lay them out: frames of the widget's own size, numFrames = the count,
     the strip under MAX_STRIP px (docs/NOTES.md 2026-10-07)."""
